@@ -1,0 +1,1 @@
+{"description":"工具箱 AI 剪辑的 DeepSeek 云端代理：密钥只放后端，前端只调代理接口","engines":{"node":">=18"},"main":"server.js","name":"deepseek-proxy","private":true,"scripts":{"start":"node server.js","test":"node test/mock-test.js"},"version":"1.0.0"}
