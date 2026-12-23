@@ -17,6 +17,10 @@
  *   POST /api/music-recommend { requirement, category, style, script, durationSec }
  *                    -> { recommendations:[{title,artist,reason,scene,bpm,freeStyle,searchKeyword}] }
  *                    （只推荐抖音热门/爆款音乐方向，不提供音频、歌词或下载）
+ *   POST /api/seedance-test { prompt, durationSec, ratio, resolution? }
+ *                    -> { taskId, status, model }（火山方舟 Seedance 实测，创建异步任务）
+ *   GET  /api/seedance-test/{taskId}
+ *                    -> { taskId, status, videoUrl, usage:{completionTokens,totalTokens}, ... }
  *
  * 环境变量：
  *   DEEPSEEK_API_KEY   必填（部署时在 Render 后台填，不要写进代码/仓库）
@@ -26,6 +30,10 @@
  *   DEEPSEEK_MODEL     默认 deepseek-flash
  *   DEEPSEEK_BASE_URL  默认 https://api.deepseek.com（仅供本地 mock 测试覆盖）
  *   RATE_LIMIT_PER_MIN 每 IP 每分钟请求上限，默认 10
+ *   ARK_API_KEY        火山方舟 API Key（Seedance 实测用，只放后端环境变量）
+ *   ARK_BASE_URL       默认 https://ark.cn-beijing.volces.com/api/v3（仅供本地 mock 覆盖）
+ *   SEEDANCE_MODEL     默认 doubao-seedance-1-0-pro-fast-251015
+ *   SEEDANCE_RATE_LIMIT_PER_MIN Seedance 创建任务每 IP 每分钟上限，默认 2
  */
 
 const http = require('node:http');
@@ -44,6 +52,11 @@ const MAX_REQUIREMENT_CHARS = 500;
 const MAX_STYLE_CHARS = 50;
 const MAX_DRAFT_CHARS = 1200;
 const UPSTREAM_TIMEOUT_MS = 30 * 1000;
+const ARK_API_KEY = (process.env.ARK_API_KEY || '').trim();
+const ARK_BASE_URL = (process.env.ARK_BASE_URL || 'https://ark.cn-beijing.volces.com/api/v3').replace(/\/+$/, '');
+const SEEDANCE_MODEL = (process.env.SEEDANCE_MODEL || 'doubao-seedance-1-0-pro-fast-251015').trim();
+const SEEDANCE_RATE_LIMIT = Math.max(1, Number(process.env.SEEDANCE_RATE_LIMIT_PER_MIN) || 2);
+const MAX_SEEDANCE_PROMPT_CHARS = 500;
 
 const ALLOWED_ORIGINS = new Set(
   (process.env.ALLOWED_ORIGIN || 'https://x2630185219-ran.github.io')
@@ -61,15 +74,16 @@ function isAllowedOrigin(origin) {
 
 /* ---------------- 每 IP 限流（滑动窗口，内存版） ---------------- */
 const hits = new Map(); // ip -> number[] 时间戳
-function rateLimited(ip) {
+function rateLimited(ip, limit = RATE_LIMIT, bucket = '') {
   const now = Date.now();
-  const arr = (hits.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
-  if (arr.length >= RATE_LIMIT) {
-    hits.set(ip, arr);
+  const key = bucket ? `${bucket}:${ip}` : ip;
+  const arr = (hits.get(key) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (arr.length >= limit) {
+    hits.set(key, arr);
     return Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - arr[0])) / 1000)); // Retry-After 秒
   }
   arr.push(now);
-  hits.set(ip, arr);
+  hits.set(key, arr);
   return 0;
 }
 // 定期清理过期记录，避免内存无限增长
@@ -535,6 +549,126 @@ async function handleMusicRecommend(input) {
   return { recommendations };
 }
 
+
+/* ---------------- /api/seedance-test：火山方舟 Seedance 实测 ----------------
+ * 官方异步任务接口（火山方舟视频生成教程）：
+ *   POST {ARK_BASE_URL}/contents/generations/tasks
+ *     { model, content:[{type:'text',text}], ratio, duration, resolution, watermark }
+ *     -> { id }
+ *   GET  {ARK_BASE_URL}/contents/generations/tasks/{id}
+ *     -> { id, model, status, content:{video_url}, usage:{completion_tokens,total_tokens},
+ *          resolution, ratio, duration, ... }
+ * 参数（ratio/duration/resolution）都在请求体顶层，不在 content 里。
+ * Seedance 1.0 系列：duration 2-12 秒整数；resolution 480p/720p/1080p；
+ * ratio 16:9/4:3/1:1/3:4/9:16/21:9/adaptive。
+ * 仅测试用：创建任务单独限流，Key 只从 ARK_API_KEY 读，错误不透传上游细节。
+ */
+const SEEDANCE_RATIOS = ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9', 'adaptive'];
+const SEEDANCE_RESOLUTIONS = ['480p', '720p', '1080p'];
+
+function requireArkKey() {
+  if (!ARK_API_KEY) {
+    throw Object.assign(
+      new Error('Seedance 尚未配置（后端缺少 ARK_API_KEY）'),
+      { status: 503 }
+    );
+  }
+}
+
+async function callArk(pathname, { method = 'GET', body } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+  try {
+    const resp = await fetch(`${ARK_BASE_URL}${pathname}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ARK_API_KEY}`,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      // 只记录状态码，绝不把上游响应体/密钥透传给前端
+      console.error(`[deepseek-proxy] ark upstream HTTP ${resp.status}`);
+      throw Object.assign(new Error('Seedance 服务暂时不可用，请稍后再试'), { status: 502 });
+    }
+    const data = await resp.json().catch(() => null);
+    if (!data || typeof data !== 'object') {
+      throw Object.assign(new Error('Seedance 没有返回有效结果，请重试'), { status: 502 });
+    }
+    return data;
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw Object.assign(new Error('Seedance 响应超时，请重试'), { status: 504 });
+    }
+    if (err && err.status) throw err;
+    console.error('[deepseek-proxy] ark upstream request failed:', err && err.message);
+    throw Object.assign(new Error('Seedance 服务暂时不可用，请稍后再试'), { status: 502 });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleSeedanceCreate(input) {
+  const prompt = cleanText(input.prompt, MAX_SEEDANCE_PROMPT_CHARS);
+  if (!prompt) {
+    throw Object.assign(new Error('请先填写视频提示词 prompt'), { status: 400 });
+  }
+  const durationRaw = Number(input.durationSec ?? input.duration);
+  const duration = Number.isFinite(durationRaw) && durationRaw > 0
+    ? Math.min(12, Math.max(2, Math.round(durationRaw))) : 5;
+  const ratio = SEEDANCE_RATIOS.includes(input.ratio) ? input.ratio : '9:16';
+  const resolution = SEEDANCE_RESOLUTIONS.includes(input.resolution) ? input.resolution : '720p';
+  requireArkKey();
+  const data = await callArk('/contents/generations/tasks', {
+    method: 'POST',
+    body: {
+      model: SEEDANCE_MODEL,
+      content: [{ type: 'text', text: prompt }],
+      ratio,
+      duration,
+      resolution,
+      watermark: true,
+    },
+  });
+  const taskId = typeof data.id === 'string' ? data.id : '';
+  if (!taskId) {
+    throw Object.assign(new Error('Seedance 没有返回任务 ID，请重试'), { status: 502 });
+  }
+  return { taskId, status: typeof data.status === 'string' ? data.status : 'queued', model: SEEDANCE_MODEL };
+}
+
+async function handleSeedanceGet(taskId) {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(taskId)) {
+    throw Object.assign(new Error('任务 ID 不合法'), { status: 400 });
+  }
+  requireArkKey();
+  const data = await callArk(`/contents/generations/tasks/${encodeURIComponent(taskId)}`);
+  const usage = data.usage && typeof data.usage === 'object' ? data.usage : {};
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+  const out = {
+    taskId: typeof data.id === 'string' ? data.id : taskId,
+    status: typeof data.status === 'string' ? data.status : 'unknown',
+    model: typeof data.model === 'string' ? data.model : SEEDANCE_MODEL,
+    videoUrl: data.content && typeof data.content.video_url === 'string' ? data.content.video_url : null,
+    usage: {
+      completionTokens: num(usage.completion_tokens),
+      totalTokens: num(usage.total_tokens),
+    },
+    resolution: typeof data.resolution === 'string' ? data.resolution : null,
+    ratio: typeof data.ratio === 'string' ? data.ratio : null,
+    duration: num(data.duration),
+  };
+  if (data.error && typeof data.error === 'object') {
+    out.error = {
+      code: cleanText(String(data.error.code || ''), 80) || null,
+      message: cleanText(String(data.error.message || ''), 200) || null,
+    };
+  }
+  return out;
+}
+
 /* ---------------- HTTP 服务 ---------------- */
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', 'http://localhost');
@@ -561,14 +695,30 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === 'GET' && url.pathname === '/health') {
-      return sendJson(req, res, 200, { ok: true, configured: Boolean(API_KEY), model: MODEL });
+      return sendJson(req, res, 200, { ok: true, configured: Boolean(API_KEY), model: MODEL, seedanceConfigured: Boolean(ARK_API_KEY), seedanceModel: SEEDANCE_MODEL });
     }
     if (req.method === 'GET' && url.pathname === '/') {
       return sendJson(req, res, 200, {
         ok: true,
         service: 'deepseek-proxy',
-        endpoints: ['GET /health', 'POST /api/copy', 'POST /api/parse', 'POST /api/polish-copy', 'POST /api/vision-copy', 'POST /api/music-recommend'],
+        endpoints: ['GET /health', 'POST /api/copy', 'POST /api/parse', 'POST /api/polish-copy', 'POST /api/vision-copy', 'POST /api/music-recommend', 'POST /api/seedance-test', 'GET /api/seedance-test/{taskId}'],
       });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/seedance-test') {
+      const retryAfter = rateLimited(clientIp(req), SEEDANCE_RATE_LIMIT, 'seedance-create');
+      if (retryAfter) {
+        return sendJson(req, res, 429, { error: 'Seedance 创建任务太频繁，请稍后再试' }, { 'Retry-After': String(retryAfter) });
+      }
+      const input = await readJsonBody(req);
+      return sendJson(req, res, 200, await handleSeedanceCreate(input));
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/api/seedance-test/')) {
+      const retryAfter = rateLimited(clientIp(req));
+      if (retryAfter) {
+        return sendJson(req, res, 429, { error: '请求太频繁，请稍后再试' }, { 'Retry-After': String(retryAfter) });
+      }
+      const taskId = decodeURIComponent(url.pathname.slice('/api/seedance-test/'.length));
+      return sendJson(req, res, 200, await handleSeedanceGet(taskId));
     }
     if (req.method === 'POST' && ['/api/copy', '/api/parse', '/api/polish-copy', '/api/vision-copy', '/api/music-recommend'].includes(url.pathname)) {
       const retryAfter = rateLimited(clientIp(req));
